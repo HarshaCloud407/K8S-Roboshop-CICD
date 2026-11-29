@@ -28,7 +28,7 @@ pipeline {
 
     stages {
 
-        stage('Checkout') {
+        stage('Git-checkout') {
             steps {
                 cleanWs()
                 git branch: 'main', url: 'https://github.com/HarshaCloud407/K8S-Roboshop-CICD.git'
