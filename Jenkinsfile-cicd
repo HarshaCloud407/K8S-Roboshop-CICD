@@ -16,15 +16,22 @@ pipeline {
     }
 
     environment {
-        DOCKER_USER  = 'hariprasad123456'
-        SERVICES     = 'catalogue user cart shipping payment frontend'
-        SONAR_SERVER = 'SonarQube'       // Manage Jenkins > System > SonarQube servers > Name
-        SONAR_TOOL   = 'sonar-scanner'   // Manage Jenkins > Tools > SonarQube Scanner > Name
+        // Single public ECR repo; each service is distinguished by its tag: <service>-<build>-<sha>
+        ECR_REPO       = 'public.ecr.aws/y3q7n7p0/roboshop/3teir'
+        ECR_REGISTRY   = 'public.ecr.aws'
+        ECR_PUB_REGION = 'us-east-1'          // ECR Public API only works in us-east-1
+        AWS_REGION     = 'ap-southeast-2'     // EKS cluster region
+        EKS_CLUSTER    = 'my-eks-cluster'
+        K8S_NAMESPACE  = 'roboshop'
+        SERVICES       = 'catalogue user cart shipping payment frontend'
+        DB_SERVICES    = 'mongodb redis mysql rabbitmq'
+        SONAR_SERVER   = 'SonarQube'       // CHANGE: name under Manage Jenkins > System > SonarQube servers
+        SONAR_TOOL     = 'sonar-scanner'   // CHANGE: name under Manage Jenkins > Tools > SonarQube Scanner
     }
 
     stages {
 
-        stage('Checkout') {
+        stage('Git-checkout') {
             steps {
                 cleanWs()
                 git branch: 'main', url: 'https://github.com/HarshaCloud407/K8S-Roboshop-CICD.git'
@@ -36,16 +43,12 @@ pipeline {
             }
         }
 
-        stage('Verify Services') {
+        stage('Show Repo Layout') {
             steps {
                 sh '''#!/bin/bash
                     echo "Services: [$SERVICES]"
                     [ -n "$SERVICES" ] || { echo "ERROR: SERVICES is empty"; exit 1; }
-                    for s in $SERVICES; do
-                        df=$(find . -path ./.git -prune -o -type f -path "*/$s/Dockerfile" -print | head -1)
-                        [ -n "$df" ] || { echo "ERROR: no Dockerfile found for $s"; exit 1; }
-                        echo "$s -> $(dirname "$df")"
-                    done
+                    find . -path ./.git -prune -o -type f -print | sort
                 '''
             }
         }
@@ -61,6 +64,7 @@ pipeline {
                                 set -e
                                 for s in $SERVICES; do
                                     df=$(find . -path ./.git -prune -o -type f -path "*/$s/Dockerfile" -print | head -1)
+                                    [ -n "$df" ] || { echo "ERROR: no folder found for $s"; exit 1; }
                                     dir=$(dirname "$df")
                                     echo "Sonar scan: $s ($dir)"
                                     (cd "$dir" && $SCANNER_HOME/bin/sonar-scanner \
@@ -94,7 +98,7 @@ pipeline {
                                     fi
                                     ce_url=$(grep '^ceTaskUrl=' "$rt" | cut -d= -f2-)
 
-                                    # wait for SonarQube to finish processing (max 5 min)
+                                    # wait for SonarQube to finish processing the analysis (max 5 min)
                                     for i in $(seq 1 60); do
                                         task=$(curl -s -u "$SONAR_AUTH_TOKEN:" "$ce_url")
                                         st=$(echo "$task" | grep -o '"status":"[A-Z_]*"' | head -1 | cut -d'"' -f4)
@@ -131,8 +135,9 @@ pipeline {
                     set -e
                     for s in $SERVICES; do
                         df=$(find . -path ./.git -prune -o -type f -path "*/$s/Dockerfile" -print | head -1)
+                        [ -n "$df" ] || { echo "ERROR: no Dockerfile found for $s"; exit 1; }
                         echo "Building $s from $(dirname "$df")"
-                        docker build -t $DOCKER_USER/$s:$IMAGE_TAG "$(dirname "$df")"
+                        docker build -t $ECR_REPO:$s-$IMAGE_TAG "$(dirname "$df")"
                     done
                 '''
             }
@@ -148,10 +153,10 @@ pipeline {
                             rc=0
                             for s in $SERVICES; do
                                 echo "=========== Trivy: $s ==========="
-                                trivy image --no-progress --scanners vuln --severity HIGH,CRITICAL \
+                                trivy image --no-progress --severity HIGH,CRITICAL \
                                     --exit-code $TRIVY_EXIT --format table \
                                     -o trivy-$s-$BUILD_NUMBER.txt \
-                                    $DOCKER_USER/$s:$IMAGE_TAG || rc=1
+                                    $ECR_REPO:$s-$IMAGE_TAG || rc=1
                                 cat trivy-$s-$BUILD_NUMBER.txt
                             done
                             exit $rc
@@ -161,14 +166,69 @@ pipeline {
             }
         }
 
-        stage('Docker Push') {
+        stage('Push to ECR Public') {
             steps {
-                withDockerRegistry(credentialsId: 'docker-cred', url: 'https://index.docker.io/v1/') {
+                withCredentials([[$class: 'AmazonWebServicesCredentialsBinding',
+                                  credentialsId: 'aws-cred',
+                                  accessKeyVariable: 'AWS_ACCESS_KEY_ID',
+                                  secretKeyVariable: 'AWS_SECRET_ACCESS_KEY']]) {
+                    sh '''#!/bin/bash
+                        set -eo pipefail
+                        aws ecr-public get-login-password --region $ECR_PUB_REGION | \
+                            docker login --username AWS --password-stdin $ECR_REGISTRY
+
+                        for s in $SERVICES; do
+                            echo "Pushing $ECR_REPO:$s-$IMAGE_TAG"
+                            docker push $ECR_REPO:$s-$IMAGE_TAG
+                        done
+                    '''
+                }
+            }
+        }
+
+        stage('Deploy to EKS') {
+            steps {
+                withCredentials([[$class: 'AmazonWebServicesCredentialsBinding',
+                                  credentialsId: 'aws-cred',
+                                  accessKeyVariable: 'AWS_ACCESS_KEY_ID',
+                                  secretKeyVariable: 'AWS_SECRET_ACCESS_KEY']]) {
                     sh '''#!/bin/bash
                         set -e
-                        for s in $SERVICES; do
-                            docker push $DOCKER_USER/$s:$IMAGE_TAG
+                        aws eks update-kubeconfig --region $AWS_REGION --name $EKS_CLUSTER \
+                            --kubeconfig kubeconfig-$BUILD_NUMBER
+                        export KUBECONFIG=$PWD/kubeconfig-$BUILD_NUMBER
+
+                        find_manifest() {
+                            find . -path ./.git -prune -o -type f -path "*/$1/manifest.yaml" -print | head -1
+                        }
+
+                        ns=$(find . -path ./.git -prune -o -type f -name '*namespace*.yaml' -print | head -1)
+                        if [ -n "$ns" ]; then
+                            kubectl apply -f "$ns"
+                        else
+                            kubectl get ns $K8S_NAMESPACE >/dev/null 2>&1 || kubectl create ns $K8S_NAMESPACE
+                        fi
+
+                        for s in $DB_SERVICES; do
+                            m=$(find_manifest $s)
+                            [ -n "$m" ] || { echo "ERROR: no manifest.yaml for $s"; exit 1; }
+                            kubectl apply -f "$m"
                         done
+
+                        for s in $SERVICES; do
+                            m=$(find_manifest $s)
+                            [ -n "$m" ] || { echo "ERROR: no manifest.yaml for $s"; exit 1; }
+                            sed "s|image:.*|image: $ECR_REPO:$s-$IMAGE_TAG|" "$m" | kubectl apply -f -
+                        done
+
+                        for s in $SERVICES; do
+                            kubectl rollout status deployment/$s -n $K8S_NAMESPACE --timeout=300s || {
+                                kubectl rollout undo deployment/$s -n $K8S_NAMESPACE
+                                exit 1
+                            }
+                        done
+
+                        kubectl get pods,svc -n $K8S_NAMESPACE
                     '''
                 }
             }
@@ -179,10 +239,12 @@ pipeline {
         always {
             archiveArtifacts artifacts: 'trivy-*.txt', allowEmptyArchive: true
             sh '''#!/bin/bash
-                for s in $SERVICES; do docker rmi $DOCKER_USER/$s:$IMAGE_TAG || true; done
+                for s in $SERVICES; do docker rmi $ECR_REPO:$s-$IMAGE_TAG || true; done
+                docker logout $ECR_REGISTRY || true
+                rm -f kubeconfig-* || true
             '''
         }
-        success { echo "Build ${BUILD_NUMBER} OK, pushed image tag ${IMAGE_TAG}" }
+        success { echo "Build ${BUILD_NUMBER} OK, image tag ${IMAGE_TAG}" }
         failure { echo "Build ${BUILD_NUMBER} FAILED, check the failed stage log" }
     }
 }
